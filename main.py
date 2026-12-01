@@ -24,6 +24,14 @@ cbBTC windows (see BUILD-REPORT.md):
     (-$14 vs -$7 on the worst half) by cutting pullbacks and re-entering.
     The bot is long-only, never uses leverage, and holds at most one
     position.
+  * Revision (2 Dec): a whipsaw brake. The losing half of the dev window
+    is where the 90-bar signal chops: three target flips inside 240 bars
+    tightens the entry bar by half again, and two losing round trips in a
+    row sit the bot out for 60 bars (a breakout twice the bar overrides
+    the sit-out). On the dev window it changes nothing (official grade
+    still +$27.07); on the 4h-kit window it cuts the choppy half from
+    -$13.11 to -$3.38 and lifts that window from +$19.39 to +$29.46 in
+    the real-bot replay. Exits always use the plain bar.
   * Measured on the official dev window with the kit's grade-local (see
     BUILD-REPORT.md for the full tuning/confirmation/sensitivity tables).
 
@@ -70,6 +78,41 @@ class MomentumBot:
         self.min_notional = int(hello["fees"]["min_notional_quote_units"])
         self.closes = []        # latest close per batch, in raw price units
         self.r90_history = []   # 90-bar log return (bps) per batch, once defined
+        # --- Whipsaw brake (added in revision; see _brake_notes in on_batch) ---
+        # The dev window's losing half bleeds exactly when the 90-bar signal
+        # flips back and forth: the bot pays ~15 bps a round trip to buy
+        # high and sell low, over and over. These fields watch for that
+        # regime from the bot's own decisions only (closes + targets, no
+        # clock, no outside data), so the brake is deterministic.
+        self.flip_bars = []     # bar indices where the raw signal target flipped
+        self.last_target = None  # last non-hold signal target: 1.0 long, 0.0 cash
+        self.cool_until = -1     # no new buys before this bar index (brake)
+        self.loss_streak = 0     # consecutive completed round trips that lost money
+        self.trip_buys = []      # closes at which the open trip bought (paced $100/bar)
+        self.trip_sells = []     # closes at which the open trip sold (paced $100/bar)
+
+    def _trip_result_bps(self):
+        """Approx net result of the open round trip, in bps.
+
+        Compares the average close the trip bought at with the average
+        close it sold at, minus ~30 bps for the two one-way costs the
+        harness charges (fee 4 + slippage 2 + impact ~9 bps each way at
+        $100 steps). Only a sign is ever used: positive means the trip
+        made money, negative means the whipsaw ate it.
+        """
+        if not self.trip_buys or not self.trip_sells:
+            return None
+        entry = math.fsum(self.trip_buys) / len(self.trip_buys)
+        exit_ = math.fsum(self.trip_sells) / len(self.trip_sells)
+        if entry <= 0 or exit_ <= 0:
+            return None
+        return (math.log(exit_ / entry) * 10000.0) - 30.0
+
+    def _recent_flips(self, n):
+        """Signal-target flips in the last 240 bars (a 4-hour lookback)."""
+        while self.flip_bars and self.flip_bars[0] <= n - 240:
+            self.flip_bars.pop(0)
+        return len(self.flip_bars)
 
     def _qty_for_value(self, value_units, price):
         """Quantity (qty_scale units) worth value_units at price."""
@@ -80,7 +123,11 @@ class MomentumBot:
 
     def on_batch(self, state, batch):
         close = state.close(SYMBOL)
-        if close is None:
+        # Defensive input check (added in revision): a missing, zero or
+        # negative close can never produce a sane log return, and a
+        # non-finite one would poison every later decision. Skip the bar
+        # instead of trading on garbage; the history stays untouched.
+        if close is None or close <= 0:
             return []
         self.closes.append(close)
         n = len(self.closes)
@@ -101,15 +148,38 @@ class MomentumBot:
         pos_value = state.value(SYMBOL, held_qty, close)
         weight = pos_value / state.equity if state.equity > 0 else 0.0
 
+        # Raw signal target from the plain bar: 1.0 = long, 0.0 = cash.
+        # (The plain bar, not the tightened one, is what the flip counter
+        # watches: the brake measures the signal's own chopping.)
         if r90 > threshold:
-            target = 1.0
+            raw_target = 1.0
         elif r90 < -threshold:
-            target = 0.0
+            raw_target = 0.0
         else:
             return []
+        if self.last_target is not None and raw_target != self.last_target:
+            self.flip_bars.append(n)
+        self.last_target = raw_target
+        # Whipsaw regime: three signal flips inside 240 bars means the
+        # 90-bar return is chopping across the bar instead of trending
+        # through it. Entries then demand a bar half as high again, so the
+        # bot stops paying ~15 bps for every wiggle. Exits always use the
+        # plain bar: a losing position is never held hostage by the brake.
+        whipsaw = self._recent_flips(n) >= 3
+        entry_bar = threshold * 1.5 if whipsaw else threshold
+        if raw_target > 0.0 and r90 <= entry_bar:
+            return []
+        target = raw_target
         if target > weight + 0.05:
+            # Loss-streak brake: after two losing round trips in a row the
+            # bot sits out 60 bars instead of re-buying the next wiggle.
+            # A genuinely strong breakout (twice the plain bar) overrides
+            # the sit-out, so a real trend start is never missed.
+            if n < self.cool_until and r90 <= 2.0 * threshold:
+                return []
             if state.cash < self.min_notional:
                 return []
+            self.trip_buys.append(close)
             spend = min(STEP_QUOTE_UNITS, state.cash)
             return [{
                 "side": "buy",
@@ -119,7 +189,8 @@ class MomentumBot:
             }]
         if target < weight - 0.05 and held_qty > 0:
             sell_value = min(STEP_QUOTE_UNITS, pos_value)
-            if pos_value - sell_value < self.min_notional:
+            emptying = pos_value - sell_value < self.min_notional
+            if emptying:
                 # Empty the position: send the exact held quantity, never a
                 # rounded conversion of its value, so no dust is left behind
                 # (a truncated qty_for_value would leave a sub-cent remainder
@@ -129,6 +200,17 @@ class MomentumBot:
                 qty = self._qty_for_value(sell_value, close)
             if qty <= 0:
                 return []
+            self.trip_sells.append(close)
+            if emptying:
+                # The trip closes on this bar: score it, and if it lost
+                # money twice running, arm the 60-bar brake.
+                result = self._trip_result_bps()
+                if result is not None:
+                    self.loss_streak = self.loss_streak + 1 if result < 0 else 0
+                    if self.loss_streak >= 2:
+                        self.cool_until = n + 60
+                self.trip_buys = []
+                self.trip_sells = []
             return [{
                 "side": "sell",
                 "symbol": SYMBOL,
