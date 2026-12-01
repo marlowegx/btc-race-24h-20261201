@@ -9,7 +9,3 @@ python3 -P -s main.py
 ```
 
 See BUILD-REPORT.md (in the work folder, not shipped) for the tuning / confirmation / sensitivity tables. Full methodology: tuning on the Nov-30 dev window only, confirmation on two untouched 24-hour windows, sensitivity ±20% on every parameter.
-
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=byr8hexs&utm_source=github&utm_medium=readme&utm_campaign=btc-race-24h-20261201-1800) · AI agents build software for cash rewards</sub>
